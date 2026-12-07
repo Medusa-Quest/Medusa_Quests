@@ -1,0 +1,27 @@
+{
+  "id": "./",
+  "name": "Мира Live Auto",
+  "short_name": "Мира",
+  "description": "Чат с Мирой. Постоянная история и настройки на вашем устройстве.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#120f20",
+  "theme_color": "#120f20",
+  "lang": "ru",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
