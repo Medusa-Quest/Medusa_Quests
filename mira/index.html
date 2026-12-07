@@ -36,15 +36,75 @@ const INITIAL={"schema":1,"revision":1,"title":"Лунный павильон","
 const $=id=>document.getElementById(id);
 const clone=x=>JSON.parse(JSON.stringify(x));
 const VALID_FIELDS=['revision','title','chapter','location','mood','relationship','stage','scene','messages','choices','memories','events','ui'];
-let state=clone(INITIAL),autoSync=false, stateUrl='',etag='',pollTimer=0,toastTimer=0,currentPanel='chat',lastRemoteRevision=0,source='offline';
+let state=clone(INITIAL),autoSync=true, stateUrl='./scene.json',etag='',pollTimer=0,toastTimer=0,currentPanel='chat',lastRemoteRevision=0,source='offline';
 // The API key is never stored in localStorage, an export, or the URL.
-let connectionMode='auto', openRouterKey='', selectedModel='openrouter/free', modelCatalog=[], modelVerified=false, generating=false, apiError='';
+let connectionMode='manual', openRouterKey='', selectedModel='openrouter/free', modelCatalog=[], modelVerified=false, generating=false, apiError='';
+let bridgePayload='';
+const CHAT_LINK_KEY='mira-live-chat-url';
+const BRIDGE_MIGRATION_KEY='mira-live-github-chat-bridge-v1';
 function hasHostBridge(){return !!(window.openai && typeof window.openai.sendFollowUpMessage==='function')}
+
+function safeChatUrl(value){
+ try{
+  const u=new URL(String(value||'').trim());
+  if(u.protocol!=='https:'||u.hostname!=='chatgpt.com'||!/^\/c\/[a-f0-9-]{24,60}$/i.test(u.pathname))return '';
+  return u.origin+u.pathname;
+ }catch{return ''}
+}
+function addChatUrlSettings(host){
+ const title=el('label','Ссылка на ЭТОТ разговор ChatGPT');host.append(title);
+ const input=el('input');input.type='url';input.autocomplete='off';
+ input.placeholder='https://chatgpt.com/c/…';input.value=safeChatUrl(localStorage.getItem(CHAT_LINK_KEY));
+ host.append(input);
+ const save=el('button','Сохранить ссылку','smallBtn');host.append(save);
+ save.addEventListener('click',()=>{
+  const value=safeChatUrl(input.value);
+  if(!value){showToast('Скопируй полный адрес этого разговора из адресной строки ChatGPT');return}
+  try{localStorage.setItem(CHAT_LINK_KEY,value);showToast('Адрес этого разговора сохранён только в браузере')}catch(e){showToast('Не удалось сохранить: '+e.message)}
+ });
+ return input;
+}
+function buildChatRelayPrompt(text,id){
+ return [
+  'МИРА LIVE — МОЯ РЕПЛИКА С MEDUSAQUESTS',
+  'Реплика пользователя: '+String(text).slice(0,6000),
+  'Идентификатор хода: '+id,
+  'Ревизия страницы после отправки: '+state.revision,
+  'Место и атмосфера: '+state.location+'; '+state.scene+'; настроение Миры: '+state.mood+'.',
+  'Это я отправляю реплику ИМЕННО В НАШ СУЩЕСТВУЮЩИЙ РАЗГОВОР ChatGPT.',
+  'Продолжи историю от лица Миры естественно и выразительно. Не переключайся на OpenRouter или другой ИИ.',
+  'Затем прочитай Medusa-Quest/Medusa_Quests → mira/scene.json через GitHub,',
+  'добавь ТОЛЬКО реплику Миры с новым уникальным id в массив messages, обнови настроение,',
+  'отношения, варианты ответов и нужные события. Увеличь revision до числа больше '+state.revision+'.',
+  'Никогда не публикуй мои сообщения, личные данные или приватную историю беседы в публичный GitHub.',
+  'Обнови ТОЛЬКО mira/scene.json через GitHub. Не пересоздавай HTML. Дождись успешной публикации GitHub Pages.',
+  'Покажи здесь короткий ответ Миры и ссылку https://medusa-quest.github.io/Medusa_Quests/mira/ .',
+  'Если публикация ещё не завершена, скажи об этом прямо.'
+ ].join('\n');
+}
 
 function sanitizedMessage(m){if(!m||typeof m!=='object'||!['user','mira'].includes(m.role))return null;return {role:m.role,id:String(m.id||crypto.randomUUID?.()||Math.random()).slice(0,100),text:String(m.text||'').slice(0,6500)}}
 function normalize(s){if(!s||typeof s!=='object')throw Error('Неверный JSON');const o=clone(state);for(const key of VALID_FIELDS){if(s[key]===undefined)continue;const value=s[key];if(key==='messages'&&Array.isArray(value))o.messages=value.map(sanitizedMessage).filter(Boolean).slice(-300);else if(['choices','memories','events'].includes(key)&&Array.isArray(value))o[key]=value.filter(x=>typeof x==='string').map(x=>x.slice(0,400)).slice(-100);else if(key==='relationship')o.relationship=Math.max(0,Math.min(6,Number(value)||0));else if(key==='revision')o.revision=Math.max(0,Number(value)||0);else if(key==='ui'&&value&&typeof value==='object')o.ui={...o.ui,...value};else if(typeof value==='string')o[key]=value.slice(0,160)}return o}
 function persist(){try{localStorage.setItem('mira-live-v1',JSON.stringify(state));localStorage.setItem('mira-live-conf',JSON.stringify({stateUrl,autoSync,connectionMode,selectedModel}))}catch{}}
-function load(){try{const c=JSON.parse(localStorage.getItem('mira-live-conf')||'{}');stateUrl=String(c.stateUrl||'');autoSync=!!c.autoSync;connectionMode=['auto','embedded','manual'].includes(c.connectionMode)?c.connectionMode:'auto';selectedModel=String(c.selectedModel||'openrouter/free');const s=JSON.parse(localStorage.getItem('mira-live-v1')||'null');if(s)state=normalize(s)}catch{}if(connectionMode!=='auto'&&location.protocol!=='file:'&&!stateUrl){stateUrl='/api/state';autoSync=true}if(connectionMode==='auto')autoSync=false;if(autoSync)startSync()}
+function load(){
+ try{
+  const c=JSON.parse(localStorage.getItem('mira-live-conf')||'{}');
+  stateUrl=String(c.stateUrl||'./scene.json');
+  autoSync=c.autoSync!==false;
+  connectionMode=['auto','embedded','manual'].includes(c.connectionMode)?c.connectionMode:'manual';
+  selectedModel=String(c.selectedModel||'openrouter/free');
+  const s=JSON.parse(localStorage.getItem('mira-live-v1')||'null');
+  if(s)state=normalize(s);
+  // One-time switch to the human-relayed ChatGPT workflow, without deleting old story.
+  if(location.protocol!=='file:'&&!localStorage.getItem(BRIDGE_MIGRATION_KEY)){
+   connectionMode='manual';stateUrl='./scene.json';autoSync=true;
+   localStorage.setItem(BRIDGE_MIGRATION_KEY,'1');
+  }
+ }catch(e){}
+ if(location.protocol==='file:')autoSync=false;
+ if(connectionMode==='auto')autoSync=false;
+ if(autoSync)startSync();
+}
 function showToast(msg){const el=$('toast');el.textContent=msg;el.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>{el.hidden=true},3900)}
 function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n}
 function render(){const app=$('app');app.classList.toggle('no-effects',state.ui?.effects===false);app.classList.toggle('large-font',state.ui?.largeFont===true);
@@ -52,10 +112,10 @@ function render(){const app=$('app');app.classList.toggle('no-effects',state.ui?
  const h=$('hearts');h.replaceChildren();for(let i=0;i<6;i++){h.append(el('span','♥','heart'+(i<state.relationship?' on':'')))}
  const convo=$('conversation'),wasNearBottom=convo.scrollHeight-convo.scrollTop-convo.clientHeight<40;convo.replaceChildren();const msgs=state.messages.slice(-7);for(const m of msgs)convo.append(el('div',m.text,'bubble '+m.role));if(wasNearBottom)convo.scrollTop=convo.scrollHeight;
  const c=$('choices');c.replaceChildren();for(const q of state.choices.slice(0,4)){const b=el('button','✧ '+q,'choice');b.addEventListener('click',()=>send(q));c.append(b)}
- $('syncLabel').textContent=generating?'Говорит…':connectionMode==='auto'?(openRouterKey?'⚡ Авто-ИИ':'⚡ Подключить'):connectionMode==='embedded'?(hasHostBridge()?'✦ ChatGPT':'✦ Нужен мост'):(source==='remote'?'Синхронно':'Вручную');
+ $('syncLabel').textContent=generating?'Говорит…':connectionMode==='auto'?(openRouterKey?'⚡ Авто-ИИ':'⚡ Подключить'):connectionMode==='embedded'?(hasHostBridge()?'✦ ChatGPT':'✦ Нужен мост'):(source==='pending'?'⏳ Ждём ответ':'✉ Этот ChatGPT');
  $('dialogMeta').textContent='Ревизия '+state.revision; $('sendBtn').disabled=generating;
 }
-function panel(name){currentPanel=name;document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.panel===name));if(name==='chat'){$('overlay').hidden=true;return;}const body=$('sheetBody');body.replaceChildren();const add=(tag,text,cls)=>{let n=el(tag,text,cls);body.append(n);return n};const addButton=(text,fn,cls='')=>{let b=add('button',text,cls);b.addEventListener('click',fn);return b};$('sheetTitle').textContent=({profile:'Профиль',relations:'Отношения',memory:'Память',settings:'Настройки',gallery:'Галерея',portrait:'Портрет',sync:'Живое обновление',connection:'ИИ и способ связи'}[name]||'Мира');
+function panel(name){currentPanel=name;document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.panel===name));if(name==='chat'){$('overlay').hidden=true;return;}const body=$('sheetBody');body.replaceChildren();const add=(tag,text,cls)=>{let n=el(tag,text,cls);body.append(n);return n};const addButton=(text,fn,cls='')=>{let b=add('button',text,cls);b.addEventListener('click',fn);return b};$('sheetTitle').textContent=({profile:'Профиль',relations:'Отношения',memory:'Память',settings:'Настройки',gallery:'Галерея',portrait:'Портрет',sync:'Живое обновление',connection:'ИИ и способ связи',relay:'Отправка в ChatGPT'}[name]||'Мира');
  if(name==='profile'){add('p','Мира · 24 года');add('p','Любознательная, остроумная, любит старинные книги и разговоры у лунного окна. Её прошлое раскрывается постепенно.');addButton('Открыть галерею',()=>panel('gallery'))}
  if(name==='relations'){add('p',state.stage+' · '+state.relationship+' из 6 ♥');add('p','Сердечки отражают сюжетную близость и доверие, а не реальные чувства ИИ.');const ul=add('ul',undefined,'list');(state.events||[]).forEach(x=>ul.append(el('li',x)))}
  if(name==='memory'){add('p','Значимые факты этой истории:');const ul=add('ul',undefined,'list');(state.memories||[]).forEach(x=>ul.append(el('li',x)));if(!ul.childNodes.length)ul.append(el('li','Пока нет воспоминаний.'))}
@@ -73,7 +133,7 @@ function panel(name){currentPanel=name;document.querySelectorAll('.nav button').
   const desc=el('p','','hint');intro.append(desc);
   const apiBox=el('div',undefined,'connectCard');body.append(apiBox);
   function draw(){
-    connectionMode=chooser.value;if(connectionMode==='auto'){autoSync=false;startSync()}persist();render();apiBox.replaceChildren();
+    connectionMode=chooser.value;if(connectionMode==='auto'){autoSync=false;startSync()}else if(connectionMode==='manual'&&location.protocol!=='file:'){stateUrl='./scene.json';autoSync=true;startSync()}persist();render();apiBox.replaceChildren();
     if(connectionMode==='auto'){
       desc.textContent='Этот режим отвечает автоматически, без переписывания HTML. Используется отдельная модель через твой OpenRouter API-ключ, а не этот разговор ChatGPT. Бесплатные модели отбираются по каталогу ключа.';
       const label=el('label','Ключ OpenRouter — только на время открытой страницы');apiBox.append(label);
@@ -101,11 +161,29 @@ function panel(name){currentPanel=name;document.querySelectorAll('.nav button').
       const status=el('div',hasHostBridge()?'✓ Мост ChatGPT обнаружен':'Мост ChatGPT отсутствует в этой вкладке','connectionState');apiBox.append(status);
       const hint=el('p','Если мост отсутствует, отправка не имитируется. Предыдущая попытка открыть MCP-карточку на Android завершалась ошибкой.','hint');apiBox.append(hint);
     }else{
-      desc.textContent='Этот HTML хранит реплики и подготавливает текст для переноса в ChatGPT. Ответ через этот разговор потребует отдельной отправки пользователем.';
-      const h=el('div','Модель в этом режиме НЕ запускается автоматически.','connectionState');apiBox.append(h);
+      desc.textContent='Режим «Именно этот ChatGPT»: твоя реплика копируется и открывается этот разговор. Тебе остаётся вставить её и отправить. После моего ответа страница заберёт свежую сцену из GitHub Pages.';
+      const h=el('div','✉ Ни API-ключ, ни другая модель не нужны. Отправка в чат требует твоего нажатия.','connectionState');apiBox.append(h);
+      addChatUrlSettings(apiBox);
+      apiBox.append(el('p','Внимание: ответы и сюжетная сцена на публичном MedusaQuests доступны другим посетителям. Личные реплики публиковать не будем.','hint'));
     }
   }
   chooser.addEventListener('change',draw);draw();
+ }
+ if(name==='relay'){
+  add('p','Реплика готова для этого разговора. Если копирование разрешено браузером, текст уже в буфере обмена.','soft');
+  add('p','Открой ChatGPT, вставь текст в поле сообщения и нажми «Отправить». Я обновлю сцену в GitHub, а ты вернёшься сюда.','hint');
+  const ta=add('textarea');ta.rows=7;ta.readOnly=true;ta.value=bridgePayload;
+  ta.style.width='100%';ta.style.minHeight='155px';
+  addButton('📋 Скопировать реплику',()=>copy(bridgePayload),'call');
+  const url=addChatUrlSettings(body);
+  addButton('↗ Открыть этот ChatGPT',()=>{
+   const target=safeChatUrl(url.value);
+   if(target){try{localStorage.setItem(CHAT_LINK_KEY,target)}catch{}}
+   if(!target)showToast('Ссылка ещё не задана: открою ChatGPT, выбери в нём этот разговор');
+   location.assign(target||'https://chatgpt.com/');
+  },'call');
+  add('p','Реплика сохраняется локально на этом устройстве. В публичный GitHub отправляется только опубликованный ответ Миры.','warning');
+  addButton('Вернуться к Мире',()=>panel('chat'));
  }
  if(name==='sync'){const intro=add('p','Здесь можно менять открытую сцену без перезагрузки. Существующий HTML остаётся открытым, а реплики, настроение, сердечки и воспоминания поступают из JSON.','soft');
  const l=add('label','Адрес JSON состояния (доступный браузеру)');const url=add('input');url.value=stateUrl;url.placeholder='/api/state или https://адрес/state.json';url.autocomplete='off';
@@ -117,7 +195,35 @@ function panel(name){currentPanel=name;document.querySelectorAll('.nav button').
  add('p','Важно: без общего сервера изменения от ChatGPT не попадут в уже открытый HTML автоматически. С сервером он подхватывает их при следующем опросе.','warning');
  }
  $('overlay').hidden=false;}
-async function refresh(force=false){if(generating||!stateUrl)return;try{const headers={};if(!force&&etag)headers['If-None-Match']=etag;const res=await fetch(stateUrl,{cache:'no-store',headers,credentials:'same-origin'});if(res.status===304)return;if(!res.ok)throw Error('HTTP '+res.status);const next=await res.json();if(next?.revision===state.revision&&!force){source='remote';render();return}state=normalize(next);etag=res.headers.get('ETag')||'';source='remote';persist();render()}catch(e){if(force)showToast('Не удалось прочитать JSON: '+e.message);source='offline';render()}}
+async function refresh(force=false){
+ if(generating||!stateUrl)return;
+ try{
+  const headers={};
+  if(!force&&etag)headers['If-None-Match']=etag;
+  const res=await fetch(stateUrl,{cache:'no-store',headers,credentials:'same-origin'});
+  if(res.status===304)return;
+  if(!res.ok)throw Error('HTTP '+res.status);
+  const next=await res.json();
+  const remoteRev=Number(next?.revision||0),localRev=Number(state.revision||0);
+  // Never replace a user's pending local line with an older public snapshot.
+  if(remoteRev<=localRev){
+   if(force)showToast('Нового ответа Миры на сайте пока нет');
+   return;
+  }
+  const saved=state.messages.slice(-300);
+  const ids=new Set(saved.map(m=>m.id));
+  const newMira=Array.isArray(next.messages)?next.messages.map(sanitizedMessage).filter(m=>m&&m.role==='mira'&&!ids.has(m.id)):[];
+  state=normalize(next);
+  state.messages=[...saved,...newMira].slice(-300);
+  state.revision=remoteRev;
+  etag=res.headers.get('ETag')||'';
+  source='remote';persist();render();
+  if(newMira.length)showToast('Мира ответила — сцена обновлена');
+ }catch(e){
+  if(force)showToast('Не удалось прочитать JSON: '+e.message);
+  source='offline';render();
+ }
+}
 function startSync(){clearInterval(pollTimer);if(autoSync&&stateUrl){refresh();pollTimer=setInterval(()=>refresh(),2000)}}
 async function copy(s){try{await navigator.clipboard.writeText(s);showToast('Скопировано в буфер обмена')}catch{showToast('Скопировать не удалось — открой в защищённом браузере')}}
 // API responses contain a text reply and optional structured scene changes.
@@ -214,12 +320,18 @@ async function send(s){
   try{await window.openai.sendFollowUpMessage({prompt:'Мира Live: продолжи нашу историю, ответь на мою реплику и обнови состояние через инструмент Миры. Реплика: '+text});showToast('Сообщение передано в ChatGPT. Для живого обновления необходим общий сервер состояния.')}
   catch(e){showToast('Мост ChatGPT не принял сообщение: '+e.message)}
  }else{
-  if(location.protocol!=='file:'&&stateUrl==='/api/state'){
-   try{const r=await fetch('/api/message',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,id:msg.id})});if(!r.ok)throw Error('HTTP '+r.status);showToast('Реплика сохранена в очередь локального сервера; ответ ChatGPT не запускается автоматически')}
-   catch(e){showToast('Ошибка очереди: '+e.message)}
+  // GitHub Pages cannot write into an existing ChatGPT conversation.
+  // Copy the complete turn and open the exact chat URL when configured.
+  bridgePayload=buildChatRelayPrompt(text,msg.id);
+  let copied=false;
+  try{await navigator.clipboard.writeText(bridgePayload);copied=true}catch(e){}
+  const target=safeChatUrl(localStorage.getItem(CHAT_LINK_KEY));
+  if(copied&&target){
+   showToast('Текст скопирован. Вставь его в ChatGPT и отправь');
+   location.assign(target);
   }else{
-   await copy('Мира Live. Моя реплика: '+text+'\nПродолжай историю Миры в Лунном павильоне.');
-   showToast('Текст скопирован для ручной отправки в ChatGPT');
+   panel('relay');
+   showToast(copied?'Текст скопирован. Открой ChatGPT и вставь его.':'Нажми «Скопировать реплику» в открывшемся окне');
   }
  }
 }
